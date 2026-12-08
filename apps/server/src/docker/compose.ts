@@ -6,6 +6,9 @@
  * quien haya creado el contenedor, asi que se tratan como entrada no confiable.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   isValidProfile,
   launchArgs,
@@ -60,6 +63,24 @@ export interface ComposeOptions {
   launch?: LaunchOptions;
 }
 
+export interface RegistryAuth {
+  host: string;
+  username: string;
+  secret: string;
+}
+
+const DOCKER_HUB_HOSTS = new Set(['registry-1.docker.io', 'docker.io', 'index.docker.io', 'registry.hub.docker.com']);
+
+export function dockerConfigFor(auths: RegistryAuth[]): { auths: Record<string, { auth: string }> } {
+  const entries: Record<string, { auth: string }> = {};
+  for (const { host, username, secret } of auths) {
+    if (!host || !secret) continue;
+    const auth = Buffer.from(`${username}:${secret}`, 'utf8').toString('base64');
+    entries[DOCKER_HUB_HOSTS.has(host) ? 'https://index.docker.io/v1/' : host] = { auth };
+  }
+  return { auths: entries };
+}
+
 export class ComposeRunner {
   /** Procesos de compose vivos, por trabajo, para poder cancelarlos. */
   readonly #running = new Map<number, ChildProcess>();
@@ -70,7 +91,16 @@ export class ComposeRunner {
     private readonly timeoutMs: number,
     private readonly dockerHost: string,
     private readonly log: Logger,
+    private readonly registryAuths: () => RegistryAuth[] = () => [],
   ) {}
+
+  async #writeDockerConfig(): Promise<string | null> {
+    const config = dockerConfigFor(this.registryAuths());
+    if (Object.keys(config.auths).length === 0) return null;
+    const dir = await mkdtemp(join(tmpdir(), 'cu-docker-config-'));
+    await writeFile(join(dir, 'config.json'), JSON.stringify(config), { mode: 0o600 });
+    return dir;
+  }
 
   /**
    * Valida el YAML antes de tocar nada.
@@ -319,7 +349,22 @@ export class ComposeRunner {
   ): Promise<string> {
     const full = ['compose', ...args];
     this.log.debug(`Ejecutando: ${this.dockerBin} ${full.join(' ')}`);
+    const dockerConfig = await this.#writeDockerConfig();
+    try {
+      return await this.#spawn(full, cwd, onOutput, jobId, extraEnv, dockerConfig);
+    } finally {
+      if (dockerConfig) await rm(dockerConfig, { recursive: true, force: true });
+    }
+  }
 
+  #spawn(
+    full: string[],
+    cwd: string,
+    onOutput: ((line: string) => void) | undefined,
+    jobId: number | undefined,
+    extraEnv: Record<string, string> | undefined,
+    dockerConfig: string | null,
+  ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const child = spawn(this.dockerBin, full, {
         cwd,
@@ -337,6 +382,7 @@ export class ComposeRunner {
           COMPOSE_PROGRESS: 'plain',
           NO_COLOR: '1',
           TZ: process.env.TZ ?? 'UTC',
+          ...(dockerConfig ? { DOCKER_CONFIG: dockerConfig } : {}),
         },
         shell: false,
       });

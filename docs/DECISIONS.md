@@ -756,3 +756,11 @@ Swap writes come from `/proc/vmstat`, volume mount options from
 of them changes anything: atime and commit are set in DSM, and log bytes are
 text, not disk cost.
 
+
+## Compose gets the registry credentials through a temporary `DOCKER_CONFIG`
+
+The credentials stored under Settings reached the Engine API pulls (`X-Registry-Auth`) but not `docker compose`: the CLI runs with a minimal environment (`HOME=/tmp`, no Docker config), so updating a Compose project whose image is private failed with "unauthorized" while "Test connection" said the credentials were fine. A `docker login` on the host does not help either, because the CLI runs inside this container.
+
+Before each Compose command a `config.json` with the stored `auths` is written to a fresh `mkdtemp` folder (mode `0700`, file `0600`) and passed as `DOCKER_CONFIG`; it is removed in a `finally`, also when the command fails. `DOCKER_CONFIG` is set after the user's launch variables, so they cannot redirect it. Docker Hub is stored under `https://index.docker.io/v1/`, the key the CLI looks for.
+
+Pulling through the Engine API first and then running `up` was discarded: it would duplicate the image resolution Compose already does (profiles, `include`, `extends`, interpolated tags) and still fail for anything Compose pulls on its own.

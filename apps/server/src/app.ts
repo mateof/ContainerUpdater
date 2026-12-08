@@ -240,6 +240,11 @@ export async function createApp(config: Config): Promise<AppContext> {
     config.composeTimeoutMs,
     dockerHost,
     log.child('compose'),
+    () =>
+      repos.registries.list().flatMap((registry) => {
+        const credentials = repos.registries.getCredentials(registry.host);
+        return credentials ? [{ host: registry.host, ...credentials }] : [];
+      }),
   );
   const recreator = new ContainerRecreator(docker, log.child('recreate'));
   const updater = new UpdaterService(docker, repos, inventory, compose, recreator, log.child('updater'));
